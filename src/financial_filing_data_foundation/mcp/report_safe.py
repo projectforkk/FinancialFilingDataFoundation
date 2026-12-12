@@ -10,8 +10,10 @@ from .service import McpQueryService, McpServiceError, RESULT_SCHEMA_VERSION
 REPORT_SAFE_VERSION = "p8-report-safe-v1"
 _FILING_ORDER = {
     "Q1": 1,
+    "Q2": 2,
     "H1": 2,
     "Q3": 3,
+    "FY": 4,
     "ANNUAL": 4,
     "ANNUAL_REPORT": 4,
 }
@@ -157,7 +159,11 @@ def get_company_report_context(
             }
         )
 
-    latest = copy.deepcopy(rows[0]) if rows else None
+    latest = next((
+        copy.deepcopy(row) for row in rows
+        if str(row.get("filing_type", "")).upper() != "EVENT"
+        and str(row.get("raw_fiscal_period", "")).upper() != "EVENT"
+    ), None)
     return _result(
         "ffdf_get_company_report_context",
         {
@@ -168,9 +174,8 @@ def get_company_report_context(
             "latest_filing": latest,
             "chronology_basis": (
                 "fiscal_year plus filing_type order "
-                "(Q1 < H1 < Q3 < ANNUAL); EVENT documents are explicit SEC "
-                "accession records and are not assigned a financial-period "
-                "order"
+                "(Q1 < Q2/H1 < Q3 < FY/ANNUAL). EVENT records are listed "
+                "but excluded from latest_filing"
             ),
             "report_guardrails": {
                 "direct_disclosure_preferred": True,

@@ -38,7 +38,7 @@ from financial_filing_data_foundation.validation import (
 from financial_filing_data_foundation.us_sec.acquisition import SecAcquirer, candidate_from_package
 from financial_filing_data_foundation.us_sec.discovery import verify_sec_discovery_observation
 from financial_filing_data_foundation.us_sec.results import index_results, save_members, summarize_results
-from financial_filing_data_foundation.us_sec.errors import P11Reason, SecError
+from financial_filing_data_foundation.us_sec.errors import P11Reason, SEC_ACCESS_FAILURES, SecError
 from financial_filing_data_foundation.us_sec.http import SecHttpClient, SecHttpConfig
 from financial_filing_data_foundation.us_sec.identity import normalize_accession, normalize_cik, sec_company
 from financial_filing_data_foundation.us_sec.ingest import ingest_sec_package, revalidate_sec_package, reuse_sec_package
@@ -950,7 +950,7 @@ def _us_results(args: argparse.Namespace) -> int:
         except (SecError, ValueError, OSError, sqlite3.Error) as exc:
             errors.append({"accession": accession, "year": year, "period": period,
                            "reason": getattr(exc, "reason_code", type(exc).__name__), "message": str(exc)})
-            if getattr(exc, "reason_code", None) in {"P11_SEC_RATE_LIMITED", "P11_SEC_ACCESS_DENIED"}:
+            if getattr(exc, "reason_code", None) in SEC_ACCESS_FAILURES:
                 break
     summary = summarize_results(years, events, annuals, today, submissions.fiscal_year_end)
     complete = not errors and not summary["missing"] and not summary["review"] and bool(annuals or summary["coverage"])

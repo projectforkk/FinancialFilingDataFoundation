@@ -396,20 +396,18 @@ class SecHttpClient:
                 return response
 
             if response.status in {403, 429}:
-                if attempt + 1 >= self.config.max_attempts:
+                delay = _retry_after(response.headers)
+                if delay is None:
+                    delay = min(2.0**attempt, 8.0)
+                remaining = total_deadline - time.monotonic()
+                if attempt + 1 >= self.config.max_attempts or delay >= remaining:
                     reason = (
                         P11Reason.P11_SEC_RATE_LIMITED
                         if response.status == 429
                         else P11Reason.P11_SEC_ACCESS_DENIED
                     )
                     raise SecError(reason, f"SEC returned HTTP {response.status}", retryable=True)
-                delay = _retry_after(response.headers)
-                if delay is None:
-                    delay = min(2.0**attempt, 8.0)
-                remaining = total_deadline - time.monotonic()
-                if remaining <= 0:
-                    raise SecError(P11Reason.P11_SEC_DISCOVERY_FAILED, "SEC total timeout exceeded", retryable=True)
-                self.sleep(min(delay, remaining))
+                self.sleep(delay)
                 continue
 
             if 500 <= response.status < 600 and attempt + 1 < self.config.max_attempts:

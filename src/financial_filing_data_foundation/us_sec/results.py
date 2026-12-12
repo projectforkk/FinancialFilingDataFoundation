@@ -18,14 +18,28 @@ _EXTRA = r"(?P<extra>\s+(?:and|&)\s+(?:the\s+)?(?:full[- ]year|interim|first hal
 _YEAR = r"(?:fiscal\s+)?(?P<year>20\d{2})"
 _RESULTS = r"(?:unaudited\s+)?financial (?:and operating )?results\b"
 _RELEASES = tuple(re.compile(_VERB + pattern, re.I) for pattern in (
+    r"(?P<q>fourth[ -]quarter|Q4)(?:\s+(?P<quarter_year>20\d{2}))?"
+    r"\s+(?P<extra>(?:and|&) fiscal year)\s+(?P<year>20\d\s?\d)\s+" + _RESULTS,
     _Q + _EXTRA + r"\s+(?:of\s+)?" + _YEAR + r"\s+" + _RESULTS,
     _YEAR + r"\s+" + _Q + _EXTRA + r"\s+" + _RESULTS,
     _RESULTS + r"\s+for (?:the )?" + _Q + _EXTRA + r"\s+(?:of\s+)?" + _YEAR + r"\b",
 ))
+_NOTICE_SUFFIX = re.compile(
+    r"[\s,:;–—-]+(?:(?:and|&)\s+)?"
+    r"(?:(?:to|will)\s+be\s+(?:released|announced|published|reported)|"
+    r"release(?:\s+(?:date|timing|schedule|and|&|on))?|"
+    r"(?:earnings|conference|investor)\s+call|schedule|webcast|on|date)\b", re.I,
+)
 _STATEMENT = re.compile(
     r"\b(?:financial statements|statements of (?:comprehensive income|cash flows|operations))"
     r"\s+for the (six|nine) months ended (June 30|September 30),?\s+"
     r"(20\d{2})(?:\s+and\s+(20\d{2}))?\b", re.I,
+)
+_CUMULATIVE = re.compile(
+    r"\b(?:condensed )?consolidated statements of (?:income(?:/ ?\(loss\))?|cash flows|operations)"
+    r"(?: \([^)]{1,120}\))? for the three months ended (?P<end>June 30|September 30),? "
+    r"for the (?P<months>six|nine) months ended (?P=end),? "
+    r"(?P<prior>20\d{2}) (?P<current>20\d{2}) (?P=prior) (?P=current)\b", re.I,
 )
 
 
@@ -35,12 +49,16 @@ def labels(text: str) -> list[tuple[int, str, str]]:
         match = pattern.search(text[:2500])
         if not match:
             continue
-        if re.match(r"[\s,:-]+(?:release date|conference call|schedule|webcast|on\b|date\b)",
-                    text[match.end():], re.I):
+        if _NOTICE_SUFFIX.match(text, match.end()):
             return []
         q = match["q"].lower().replace("-", " ").split()[0]
         quarter = _QUARTERS.get(q, q.upper())
-        year = int(match["year"])
+        # A split year in a combined heading needs corroboration from the quarter.
+        year_text = match["year"].replace(" ", "")
+        quarter_year = match.groupdict().get("quarter_year")
+        if (quarter_year or " " in match["year"]) and quarter_year != year_text:
+            return []
+        year = int(year_text)
         found = [(year, quarter, match.group())]
         if match["extra"]:
             half = re.search(r"interim|first half", match["extra"], re.I)
@@ -48,6 +66,13 @@ def labels(text: str) -> list[tuple[int, str, str]]:
                 return []
             if half:
                 found.append((year, "H1", match.group()))
+        elif quarter in {"Q2", "Q3"}:
+            for table in _CUMULATIVE.finditer(text):
+                key = (quarter, table["end"].lower(), table["months"].lower())
+                period = {("Q2", "june 30", "six"): "H1", ("Q3", "september 30", "nine"): "9M"}.get(key)
+                if period and int(table["prior"]) == year - 1 and int(table["current"]) == year:
+                    found.append((year, period, table.group()))
+                    break
         return found
     match = _STATEMENT.search(text)
     if match:
@@ -94,11 +119,16 @@ def index_results(source: SecSourceContainer, primary: str) -> list[dict]:
         parser.close()
         text = " ".join(" ".join(parser.parts).replace("\u200b", " ").split())
         for year, period, quote in labels(text):
-            if any(row["year"] == year and row["period"] == period for row in evidence):
+            kind = "STATEMENT" if _STATEMENT.fullmatch(quote) or _CUMULATIVE.fullmatch(quote) else "RELEASE"
+            # Suppress cover references, never a second matching exhibit.
+            if doc.filename == primary and any(
+                (row["year"], row["period"], row["kind"]) == (year, period, kind)
+                for row in evidence
+            ):
                 continue
             evidence.append({
                 "year": year, "period": period, "quote": quote,
-                "kind": "STATEMENT" if _STATEMENT.fullmatch(quote) else "RELEASE",
+                "kind": kind,
                 "filename": doc.filename, "member_sha256": hashlib.sha256(body).hexdigest(),
                 "payload_start": doc.payload_start, "payload_end": doc.payload_end,
             })
@@ -126,17 +156,19 @@ def save_members(source: SecSourceContainer, matches: list[dict], folder: Path) 
 def summarize_results(years, events, annuals, today: date, fiscal_year_end):
 
     coverage, missing, future, review = {}, [], [], []
-    seen = set()
+    seen = {}
     for row in annuals:
         coverage.setdefault(f"{row['year']}-FY", []).append(row["accession"])
     for row in events:
         for match in row["matches"]:
             key = f"{match['year']}-{match['period']}"
-            coverage.setdefault(key, []).append(row["accession"])
+            accessions = coverage.setdefault(key, [])
+            if row["accession"] not in accessions:
+                accessions.append(row["accession"])
             identity = (key, match["kind"])
-            if row["form"].endswith("/A") or identity in seen:
+            evidence = (row["accession"], match.get("member_sha256"))
+            if row["form"].endswith("/A") or seen.setdefault(identity, evidence) != evidence:
                 review.append(key)
-            seen.add(identity)
     # Period boundaries are used only for the completeness check.
     # Never infer a label from filingDate or reportDate.
     for year in years:

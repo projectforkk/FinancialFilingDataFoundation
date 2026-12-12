@@ -44,6 +44,12 @@ class P11Reason(StrEnum):
     P11_INVALID_SEC_ACCESSION = "P11_INVALID_SEC_ACCESSION"
 
 
+SEC_ACCESS_FAILURES = frozenset({
+    P11Reason.P11_SEC_RATE_LIMITED.value,
+    P11Reason.P11_SEC_ACCESS_DENIED.value,
+})
+
+
 class SecError(RuntimeError):
     def __init__(
         self,

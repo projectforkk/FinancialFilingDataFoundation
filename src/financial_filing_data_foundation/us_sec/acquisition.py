@@ -21,7 +21,7 @@ from .discovery import (
     select_filing,
     verify_sec_discovery_observation,
 )
-from .errors import P11Reason, SecError
+from .errors import P11Reason, SEC_ACCESS_FAILURES, SecError
 from .http import SecHttpClient
 from .models import SecCompanyRef, SecFilingCandidate, SecIssuerKind
 from .package import SecFilingPackage, SecMemberRole, SecPackageMember, SecPackageStore, build_package
@@ -383,6 +383,8 @@ class SecAcquirer:
                 max_bytes=self.client.config.submissions_max_bytes,
             )
         except Exception as exc:
+            if isinstance(exc, SecError) and exc.reason_code in SEC_ACCESS_FAILURES:
+                raise
             raise SecError(P11Reason.P11_DISCOVERY_FRESHNESS_UNKNOWN, "current SEC discovery could not be completed") from exc
         source_documents.append({"url": submissions_url, "body": response.body})
         try:
@@ -407,6 +409,8 @@ class SecAcquirer:
                     max_bytes=self.client.config.submissions_max_bytes,
                 )
             except Exception as exc:
+                if isinstance(exc, SecError) and exc.reason_code in SEC_ACCESS_FAILURES:
+                    raise
                 raise SecError(P11Reason.P11_DISCOVERY_FRESHNESS_UNKNOWN, "SEC historical discovery could not be completed") from exc
             source_documents.append({"url": history_url, "body": history_response.body})
             try:
