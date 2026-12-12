@@ -80,7 +80,15 @@ $env:FFDF_SEC_CONTACT_EMAIL = 'your-monitored-email@example.com'
 
 ### 美国证券交易委员会 6-K/6-K/A 事件文件
 
-`6-K` 不是标准化季度槽位。季度业绩、中期业绩和其他公告都可能使用 `6-K`，因此必须提供 SEC accession，并使用 `EVENT`；不会自动把它标成 Q1、H1 或 Q3：
+批量下载外国发行人的季度、中期及年度财报时，使用财年范围即可自动查找公告编号。
+
+```powershell
+.\ffdf.cmd acquire-results --market US --ticker HTHT --from-year 2021 --to-year 2026
+```
+
+清单保存在 `workspace/ingest/us/results/<CIK>/`，按正文证据标明报告期间。命令会保存起始年至今的全部 6-K 和 6-K/A，以便找到跨年公告。详见[美股下载说明](FFDF_US_SEC_Usage.md)。
+
+手工下载单份 `6-K` 时，使用 `EVENT`、SEC 提交年份和公告编号。该事件身份独立于季度索引。
 
 ~~~powershell
 .\ffdf.cmd acquire --market US --ticker HTHT --year 2026 --period EVENT --filing-type 6-K --accession 0001104659-26-109789

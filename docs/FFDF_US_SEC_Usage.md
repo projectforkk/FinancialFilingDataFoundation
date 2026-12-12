@@ -34,7 +34,21 @@ $env:FFDF_SEC_CONTACT_EMAIL = 'your-monitored-email@example.com'
 .\ffdf.cmd acquire --market US --ticker AAPL --year 2025 --period Q3
 ```
 
-精确下载外国发行人的 `6-K`：
+### 按财年批量发现外国发行人业绩
+
+```powershell
+.\ffdf.cmd acquire-results --market US --ticker HTHT --from-year 2021 --to-year 2026
+```
+
+也可用 `--cik 0001483994` 替换 `--ticker HTHT`。无需手工提供公告编号。年报按报告年度查找 20-F 或 40-F。为保留跨年第四季度和迟报，事件从起始年元旦扫描到运行日，即使结束年度早于当年也会下载其后披露的 6-K 和 6-K/A。范围较大时，首次执行会同时保存运营公告等非财报文件。再次执行刷新官方目录，优先复用已验证的原始包。
+
+查看输出中的 `manifest`。清单的 `annuals[].primary_path` 指向年度主文，`events[].matches[].member_path` 指向季度或中期文件。事件行的 `year` 为提交年份，匹配项的 `year` 为业绩年份。按 `coverage` 查各期公告编号，同一公告可同时披露 Q2 和 H1。独立半年报、九个月报与合并业绩公告分别保留。没有匹配的事件仍可通过 `source_path` 查看原始提交。
+
+只有明确的英文业绩表述和指定的报表期间标题参与索引。扫描主文及 EX-99 的网页或文本内容，未支持的附件格式需人工查看。缺期、冲突、命中修订公告或单份获取出错时检查 `missing`、`review`、`errors`，汇总状态为 `REVIEW_REQUIRED` 时退出码为 6。自然年公司尚未结束的期间列入 `future`。命令不解析财务指标，不发布至 P8。
+
+### 精确下载外国发行人的单份公告
+
+`--year` 使用 SEC 提交日的自然年。例如 2025 年第四季度业绩于 2026 年发布，查询该事件应使用 2026。
 
 ```powershell
 .\ffdf.cmd acquire --market US --ticker HTHT --year 2026 --period EVENT --filing-type 6-K --accession 0001104659-26-109789
@@ -53,11 +67,11 @@ $env:FFDF_SEC_CONTACT_EMAIL = 'your-monitored-email@example.com'
 ## 数据位置与来源链
 
 ```text
-workspace/ingest/us/
-  discovery/       SEC submissions 观察及其哈希
-  raw-store/       immutable SEC package/source container
-  p7/              SEC validation artifacts
-  p11/             SEC parsed artifacts
+workspace/ingest/
+  raw-store/       不可变的 SEC 原始提交、文件包及来源证据
+  registry.sqlite  登记记录
+  us/discovery/    SEC 发现记录
+  us/results/      按 CIK 保存的批次清单和业绩附件
 workspace/mcp/p8-live-catalog.json
 ```
 
