@@ -33,6 +33,12 @@
 5. 注册到 SEC Registry，期间为 `EVENT`；
 6. `ingest` 仍执行现有解析、验证、Registry 和 P8 发布规则；质量门控失败时不得发布为 research-ready。
 
+对于同一外国发行人同一财年的多份事件文件，`EVENT` 不是可覆盖的单一槽位。
+Registry 绑定和本地 package 仍保存 `raw_fiscal_period=EVENT`，P8 的稳定身份
+使用 `US / CIK / fiscal_year / EVENT:<accession>`；`selected_accession` 必须
+是合法的 SEC accession。这样不同 `6-K/6-K/A` 可以同时进入本地 catalog，重复
+执行同一 accession 时仍可安全复用，不能用另一份公告覆盖既有文件。
+
 禁止把 6-K 作为周期槽位的自动候选，也禁止用公司投资者关系网站或非官方镜像替换 SEC 官方源。
 
 ## 4. CLI 契约
@@ -51,6 +57,9 @@
 - CN/HK 使用 EVENT 或 accession；
 - 指定 accession 在官方 submissions 中不存在或表单不匹配。
 
+`status --period EVENT` 同样要求 accession，并只返回该 accession 的 Registry、
+P8 和发现观察状态；不把同一年度的其他事件公告混入状态结果。
+
 ## 5. 本地运行环境
 
 生产入口继续使用项目根目录下的 `ffdf.cmd` 和 `.venv`。SEC 访问必须配置 `FFDF_SEC_CONTACT_EMAIL`（或兼容的 `SEC_CONTACT_EMAIL`）；代码不得内置或猜测邮箱。SEC 请求继续使用项目内 subprocess runtime、host/path allowlist、限速、超时和大小限制。
@@ -64,3 +73,32 @@
 - 新增 6-K/6-K/A 正例、缺失 accession、错误期间、表单不匹配、历史 submissions 查找、发现观察重放和 CLI 错误优先级测试；
 - 不下载真实生产文件作为单元测试依赖；
 - 生产候选完成后必须执行 focused US SEC、全量 unit、compileall、`git diff --check`，并记录项目内验收证据。
+
+## 7. 设计修订记录（2026-12-12）
+
+本设计已按实现结果修订，当前本地候选提交为：
+
+```text
+702e2fa3a43a7b23c0e78aaadabe2cc0b19af4bf
+feat: enable deterministic US SEC event downloads
+```
+
+实现内容包括：
+
+- current/history submissions 对 `6-K/6-K/A` 的显式发现；
+- accession、表单和外国私人发行人身份门控；
+- 官方 complete-submission 下载及既有不可变来源/provenance 链复用；
+- `acquire`、`ingest`、`status` 的 `EVENT` 入口；
+- 多份事件文件的 `EVENT:<accession>` P8 唯一身份；
+- 本地用户级 `FFDF_SEC_CONTACT_EMAIL`、项目 `.venv` 和 SEC subprocess runtime 的配置核验。
+
+开发证据保存在：
+
+```text
+development/229-p11-us-event-download-evidence.md
+```
+
+验证结果：美国 SEC 测试 292 项通过，全仓单元测试 822 项通过，compileall 和
+`git diff --check` 均通过。该扩展当前状态为 `READY_FOR_REVIEW`；本设计修订和
+实现提交位于 `codex/us-sec-full-download`，尚未合并到 `main`。真实 SEC 生产文件
+下载仍需用户指定公司、财年、表单和 accession 后执行。
