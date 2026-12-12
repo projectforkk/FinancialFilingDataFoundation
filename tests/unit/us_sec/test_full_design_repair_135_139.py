@@ -683,7 +683,7 @@ def test_t138_07_wrong_namespace_root_is_not_used_as_xbrl_fact_source(tmp_path: 
 
 
 @pytest.mark.parametrize("filing_type", ["6-K", "6-K/A"])
-def test_t139_explicit_6k_is_rejected_before_us_provider_execution(filing_type: str) -> None:
+def test_t139_explicit_6k_requires_event_period(filing_type: str) -> None:
     args = _parser().parse_args(
         [
             "acquire",
@@ -703,4 +703,4 @@ def test_t139_explicit_6k_is_rejected_before_us_provider_execution(filing_type: 
     with pytest.raises(SecError) as exc_info:
         _validate_market_period(args)
 
-    assert exc_info.value.reason_code == P11Reason.P11_UNSUPPORTED_EXPLICIT_6K.value
+    assert exc_info.value.reason_code == P11Reason.P11_EVENT_PERIOD_REQUIRED.value

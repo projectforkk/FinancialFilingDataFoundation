@@ -391,6 +391,7 @@ def _reconstruct_discovery_candidates(
         company=company,
         source_url=expected_main_url,
         raw_sha256=_sha256(main_body),
+        include_event_forms=str(observation.period).upper() == "EVENT",
     )
     chunks = select_history_chunks(
         main_submissions,
@@ -435,6 +436,7 @@ def _reconstruct_discovery_candidates(
             source_url=history_url,
             raw_sha256=_sha256(body),
             allow_incomplete_periodic_rows=True,
+            include_event_forms=str(observation.period).upper() == "EVENT",
         )
         candidates.extend(history.candidates)
         if history.incomplete_periodic_rows:
@@ -447,11 +449,24 @@ def _reconstruct_discovery_candidates(
         incomplete_periodic_rows=tuple(incomplete_periodic_rows),
     )
     _reject_incomplete_rows_near_slot(aggregate, int(observation.fiscal_year))
+    event_accession = observation.selected_accession if str(observation.period).upper() == "EVENT" else None
+    event_form = None
+    if event_accession is not None:
+        event_form = next(
+            (
+                str(row.get("form") or "").upper()
+                for row in observation.candidates
+                if str(row.get("accession") or "") == event_accession
+            ),
+            None,
+        )
     return merge_filing_candidates(
         discover_filings(
             aggregate,
             fiscal_year=int(observation.fiscal_year),
             period=str(observation.period),
+            accession=event_accession,
+            filing_type=event_form,
         )
     )
 
@@ -651,6 +666,11 @@ def _history_filing_cutoff(
     period: str,
 ) -> date:
     normalized_period = str(period).strip().upper()
+    if normalized_period == "EVENT":
+        # An explicit accession is the event identity.  Retain the complete
+        # official submissions history so an old 6-K cannot be missed merely
+        # because it is no longer present in the SEC recent window.
+        return date(1900, 1, 1)
     if normalized_period == "FY":
         # FY discovery is defined by report-period year.  A filing for the
         # requested annual report cannot belong to a filing-date range before
@@ -804,7 +824,7 @@ def _normalize_fiscal_year_end(value: Any) -> str | None:
 
 def _issuer_kind(form: str) -> SecIssuerKind:
     base = SecFormPolicy.base_form(form)
-    if base in {"20-F", "40-F"}:
+    if base in {"20-F", "40-F", "6-K"}:
         return SecIssuerKind.FPI
     if base in {"10-K", "10-Q"}:
         return SecIssuerKind.DOMESTIC
@@ -818,6 +838,7 @@ def parse_submissions(
     source_url: str | None = None,
     raw_sha256: str | None = None,
     allow_incomplete_periodic_rows: bool = False,
+    include_event_forms: bool = False,
 ) -> SecSubmissions:
     if not isinstance(payload, dict):
         raise SecError(P11Reason.P11_SEC_DISCOVERY_FAILED, "SEC submissions must be an object")
@@ -861,7 +882,10 @@ def parse_submissions(
         # Non-periodic submissions can legitimately carry unrelated nested
         # documents. They are not candidates for the P11 periodic provider, so
         # do not construct or validate an archive URL for them.
-        if SecFormPolicy.base_form(form) not in {"10-K", "10-Q", "20-F", "40-F"}:
+        allowed_forms = {"10-K", "10-Q", "20-F", "40-F"}
+        if include_event_forms:
+            allowed_forms.add("6-K")
+        if SecFormPolicy.base_form(form) not in allowed_forms:
             continue
         if not isinstance(primary_document, str) or not primary_document.strip():
             if allow_incomplete_periodic_rows:
@@ -1085,10 +1109,43 @@ def discover_filings(
     fiscal_year: int,
     period: str,
     issuer_kind: SecIssuerKind | None = None,
+    accession: str | None = None,
+    filing_type: str | None = None,
 ) -> tuple[SecFilingCandidate, ...]:
     normalized_period = period.strip().upper()
+    if normalized_period == "EVENT":
+        if issuer_kind not in {None, SecIssuerKind.UNKNOWN, SecIssuerKind.FPI}:
+            raise SecError(
+                P11Reason.P11_FORM_POLICY_MISMATCH,
+                "SEC EVENT filings are supported only for foreign private issuers",
+            )
+        if not accession or not _ACCESSION_RE.fullmatch(str(accession)):
+            raise SecError(
+                P11Reason.P11_FORM_POLICY_MISMATCH,
+                "EVENT discovery requires an exact SEC accession",
+            )
+        requested_form = (filing_type or "6-K").strip().upper()
+        if requested_form not in {"6-K", "6-K/A"}:
+            raise SecError(
+                P11Reason.P11_FORM_POLICY_MISMATCH,
+                "EVENT discovery supports only SEC 6-K or 6-K/A",
+            )
+        matches = tuple(
+            candidate
+            for candidate in submissions.candidates
+            if candidate.accession == str(accession)
+            and candidate.form == requested_form
+            and candidate.base_form == "6-K"
+            and candidate.issuer_kind is SecIssuerKind.FPI
+        )
+        return merge_filing_candidates(matches)
     if normalized_period not in {"Q1", "Q2", "Q3", "FY"}:
         raise SecError(P11Reason.P11_FORM_POLICY_MISMATCH, f"unsupported US period: {period}")
+    if accession is not None or filing_type is not None:
+        raise SecError(
+            P11Reason.P11_FORM_POLICY_MISMATCH,
+            "SEC accession/form overrides are only valid for EVENT requests",
+        )
     annual_candidates = _annual_candidates(
         submissions,
         fiscal_year=fiscal_year,

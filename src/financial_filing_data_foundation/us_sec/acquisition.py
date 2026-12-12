@@ -361,6 +361,8 @@ class SecAcquirer:
         *,
         fiscal_year: int,
         period: str,
+        accession: str | None = None,
+        filing_type: str | None = None,
     ) -> tuple[SecDiscoveryObservation, tuple[SecFilingCandidate, ...]]:
         if not callable(getattr(self.client, "fetch", None)):
             raise SecError(P11Reason.P11_DISCOVERY_FRESHNESS_UNKNOWN, "SEC discovery client is unavailable")
@@ -384,6 +386,7 @@ class SecAcquirer:
             company=company,
             source_url=submissions_url,
             raw_sha256=source_documents[-1].get("sha256"),
+            include_event_forms=str(period).strip().upper() == "EVENT",
         )
         all_candidates = list(submissions.candidates)
         incomplete_periodic_rows = list(submissions.incomplete_periodic_rows)
@@ -407,6 +410,7 @@ class SecAcquirer:
                 company=company,
                 source_url=history_url,
                 allow_incomplete_periodic_rows=True,
+                include_event_forms=str(period).strip().upper() == "EVENT",
             )
             all_candidates.extend(historical.candidates)
             incomplete_periodic_rows.extend(historical.incomplete_periodic_rows)
@@ -419,7 +423,13 @@ class SecAcquirer:
             incomplete_periodic_rows=tuple(incomplete_periodic_rows),
         )
         _reject_incomplete_rows_near_slot(aggregate, fiscal_year)
-        candidates = discover_filings(aggregate, fiscal_year=fiscal_year, period=period)
+        candidates = discover_filings(
+            aggregate,
+            fiscal_year=fiscal_year,
+            period=period,
+            accession=accession,
+            filing_type=filing_type,
+        )
         rows = merge_filing_candidates(candidates)
         decision = derive_discovery_decision(rows)
         state = decision.state
@@ -442,11 +452,15 @@ class SecAcquirer:
         *,
         fiscal_year: int,
         period: str,
+        accession: str | None = None,
+        filing_type: str | None = None,
     ) -> SecDiscoveryObservation:
         observation, _ = self._discover_with_candidates(
             company,
             fiscal_year=fiscal_year,
             period=period,
+            accession=accession,
+            filing_type=filing_type,
         )
         return observation
 
@@ -457,12 +471,16 @@ class SecAcquirer:
         fiscal_year: int,
         period: str,
         observation: SecDiscoveryObservation | None = None,
+        accession: str | None = None,
+        filing_type: str | None = None,
     ) -> SecAcquisitionResult:
         if observation is None:
             observation, candidates = self._discover_with_candidates(
                 company,
                 fiscal_year=fiscal_year,
                 period=period,
+                accession=accession,
+                filing_type=filing_type,
             )
         else:
             candidates = tuple(_candidate_from_record(row, company) for row in observation.candidates)
@@ -690,7 +708,7 @@ def candidate_from_package(package: SecFilingPackage, company: SecCompanyRef) ->
     base_form = SecFormPolicy.base_form(package.form)
     kind = (
         SecIssuerKind.FPI
-        if base_form in {"20-F", "40-F"}
+        if base_form in {"20-F", "40-F", "6-K"}
         else SecIssuerKind.DOMESTIC
         if base_form in {"10-K", "10-Q"}
         else SecIssuerKind.UNKNOWN

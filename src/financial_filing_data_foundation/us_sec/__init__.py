@@ -1,6 +1,6 @@
 from .errors import P11Reason, SecError
 from .feature_gate import is_us_development_enabled, require_us_development
-from .identity import normalize_cik, normalize_ticker, resolve_ticker, sec_company
+from .identity import normalize_accession, normalize_cik, normalize_ticker, resolve_ticker, sec_company
 from .models import SecCompanyRef, SecFilingCandidate, SecFilingSlot, SecIssuerKind
 from .policy import SecFormPolicy
 from .acquisition import SecAcquirer, SecAcquisitionResult
@@ -33,6 +33,7 @@ __all__ = [
     "SecIssuerKind",
     "is_us_development_enabled",
     "normalize_cik",
+    "normalize_accession",
     "normalize_ticker",
     "require_us_development",
     "resolve_ticker",

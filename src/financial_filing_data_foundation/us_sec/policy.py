@@ -8,6 +8,13 @@ class SecFormPolicy:
     @staticmethod
     def forms_for(period: str, issuer_kind: SecIssuerKind) -> tuple[str, ...]:
         normalized = period.strip().upper()
+        if normalized == "EVENT":
+            if issuer_kind is SecIssuerKind.FPI:
+                return ("6-K", "6-K/A")
+            raise SecError(
+                P11Reason.P11_FORM_POLICY_MISMATCH,
+                "SEC EVENT filings are supported only for foreign private issuers",
+            )
         if normalized not in {"Q1", "Q2", "Q3", "FY"}:
             raise ValueError(f"unsupported US period: {period!r}")
         if issuer_kind is SecIssuerKind.FPI:

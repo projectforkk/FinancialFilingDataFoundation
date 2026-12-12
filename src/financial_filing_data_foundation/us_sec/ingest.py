@@ -12,7 +12,7 @@ from financial_filing_data_foundation.mcp.catalog import McpCatalog
 from financial_filing_data_foundation.mcp.service import McpQueryService
 from financial_filing_data_foundation.registry import SQLiteRegistry
 
-from .identity import sec_company
+from .identity import normalize_accession, sec_company
 from .discovery import SecDiscoveryObservation
 from .package import SecFilingPackage, SecPackageStore
 from .parser import SEC_ARTIFACT_SCHEMA, SecParseResult, load_sec_artifacts, parse_sec_package
@@ -115,6 +115,14 @@ def _upsert_catalog(
         payload = {"schema_version": "p8-mcp-catalog-v1", "documents": []}
     if payload.get("schema_version") != "p8-mcp-catalog-v1" or not isinstance(payload.get("documents"), list):
         raise ValueError("P8 catalog schema is invalid")
+    normalized_period = period.upper()
+    selected_accession = (
+        discovery_observation.selected_accession
+        if discovery_observation is not None
+        else validation.selected_accession or parsed.selected_accession
+    )
+    if normalized_period == "EVENT":
+        selected_accession = normalize_accession(selected_accession or package.accession)
     document = {
         "document_sha256": package.package_sha256,
         "package_sha256": package.package_sha256,
@@ -138,9 +146,7 @@ def _upsert_catalog(
             else validation.discovery_checked_at or parsed.discovery_checked_at
         ),
         "selected_accession": (
-            discovery_observation.selected_accession
-            if discovery_observation is not None
-            else validation.selected_accession or parsed.selected_accession
+            selected_accession
         ),
         "discovery_state": (
             discovery_observation.state
@@ -150,11 +156,16 @@ def _upsert_catalog(
         "fact_source_mode": parsed.fact_source_mode,
         "package_source_provenance_sha256": validation.package_source_provenance_sha256,
         "fiscal_year": package.fiscal_year,
-        "filing_type": period.upper(),
-        "raw_fiscal_period": period.upper(),
+        "filing_type": normalized_period,
+        "raw_fiscal_period": normalized_period,
         "sec_artifact_dir": _relative(root, parsed.artifact_dir),
     }
-    identity = ("US", str(document["company_id"]).upper(), package.fiscal_year, period.upper())
+    identity_period = (
+        f"EVENT:{selected_accession}"
+        if normalized_period == "EVENT"
+        else normalized_period
+    )
+    identity = ("US", str(document["company_id"]).upper(), package.fiscal_year, identity_period)
     documents = payload["documents"]
     replacement: int | None = None
     for index, row in enumerate(documents):
@@ -163,11 +174,17 @@ def _upsert_catalog(
             row_company = f"US:CIK{str(row.get('cik')).zfill(10)}"
         if not row_company:
             row_company = str(row.get("ticker", "")).upper()
+        row_period = str(row.get("raw_fiscal_period", row.get("filing_type", ""))).upper()
+        row_identity_period = (
+            f"EVENT:{str(row.get('selected_accession') or '').strip()}"
+            if row_period == "EVENT"
+            else row_period
+        )
         row_identity = (
             str(row.get("market", "")).upper(),
             row_company.upper(),
             int(row.get("fiscal_year", 0)),
-            str(row.get("raw_fiscal_period", row.get("filing_type", ""))).upper(),
+            row_identity_period,
         )
         if str(row.get("document_sha256", "")).lower() == package.package_sha256 and row_identity != identity:
             raise ValueError("P8 catalog package SHA is bound to a different filing identity")

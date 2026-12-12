@@ -168,8 +168,9 @@ def get_company_report_context(
             "latest_filing": latest,
             "chronology_basis": (
                 "fiscal_year plus filing_type order "
-                "(Q1 < H1 < Q3 < ANNUAL); publication timestamps are not "
-                "present in the P8 catalog"
+                "(Q1 < H1 < Q3 < ANNUAL); EVENT documents are explicit SEC "
+                "accession records and are not assigned a financial-period "
+                "order"
             ),
             "report_guardrails": {
                 "direct_disclosure_preferred": True,

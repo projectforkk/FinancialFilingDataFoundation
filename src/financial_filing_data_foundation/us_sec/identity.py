@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 
 from .errors import P11Reason, SecError
 from .models import SecCompanyRef
+
+
+_ACCESSION_RE = re.compile(r"^\d{10}-\d{2}-\d{6}$")
 
 
 def normalize_cik(value: str) -> str:
@@ -13,6 +17,16 @@ def normalize_cik(value: str) -> str:
     if not raw.isascii() or not raw.isdigit() or not 1 <= len(raw) <= 10:
         raise SecError(P11Reason.P11_INVALID_US_IDENTITY, "CIK must contain 1-10 digits")
     return raw.zfill(10)
+
+
+def normalize_accession(value: str) -> str:
+    raw = str(value).strip()
+    if not _ACCESSION_RE.fullmatch(raw):
+        raise SecError(
+            P11Reason.P11_INVALID_SEC_ACCESSION,
+            "SEC accession must match ##########-##-######",
+        )
+    return raw
 
 
 def normalize_ticker(value: str) -> str:

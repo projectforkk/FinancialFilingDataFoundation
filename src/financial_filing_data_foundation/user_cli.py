@@ -37,7 +37,7 @@ from financial_filing_data_foundation.validation import (
 from financial_filing_data_foundation.us_sec.acquisition import SecAcquirer, candidate_from_package
 from financial_filing_data_foundation.us_sec.errors import P11Reason, SecError
 from financial_filing_data_foundation.us_sec.http import SecHttpClient, SecHttpConfig
-from financial_filing_data_foundation.us_sec.identity import normalize_cik, sec_company
+from financial_filing_data_foundation.us_sec.identity import normalize_accession, normalize_cik, sec_company
 from financial_filing_data_foundation.us_sec.ingest import ingest_sec_package, revalidate_sec_package, reuse_sec_package
 from financial_filing_data_foundation.us_sec.package import SecPackageStore
 from financial_filing_data_foundation.us_sec.source import (
@@ -63,7 +63,7 @@ from financial_filing_data_foundation.us_sec.ticker_map import (
 from financial_filing_data_foundation.us_sec.validation import load_sec_validation, sec_validation_artifact_dir
 
 
-_PERIODS = ("Q1", "Q2", "H1", "Q3", "FY")
+_PERIODS = ("Q1", "Q2", "H1", "Q3", "FY", "EVENT")
 _IDENTITY_FILING_TYPE = {
     "Q1": "QUARTERLY_REPORT",
     "H1": "INTERIM_REPORT",
@@ -139,14 +139,52 @@ def _validate_market_period(args: argparse.Namespace) -> None:
     market = str(args.market).strip().upper()
     period = str(args.period).strip().upper()
     filing_type = str(getattr(args, "filing_type", "") or "").strip().upper()
-    if market == "US" and filing_type in {"6-K", "6-K/A"}:
+    accession = str(getattr(args, "accession", "") or "").strip()
+    event_form = filing_type in {"6-K", "6-K/A"}
+    if market != "US" and (period == "EVENT" or accession or event_form):
         raise SecError(
-            P11Reason.P11_UNSUPPORTED_EXPLICIT_6K,
-            "explicit SEC 6-K and 6-K/A acquisition is deferred from P11 v1",
+            P11Reason.P11_EVENT_ACCESSION_FORBIDDEN,
+            "SEC event accession is only supported for the US market",
         )
-    allowed = {"Q1", "Q2", "Q3", "FY"} if market == "US" else {"Q1", "H1", "Q3", "FY"}
+    if market == "US":
+        if period == "EVENT" or event_form or accession:
+            if accession and not event_form and period != "EVENT":
+                raise SecError(
+                    P11Reason.P11_EVENT_ACCESSION_FORBIDDEN,
+                    "--accession is only valid for US --period EVENT requests",
+                )
+            if period != "EVENT":
+                raise SecError(
+                    P11Reason.P11_EVENT_PERIOD_REQUIRED,
+                    "SEC 6-K and 6-K/A requests must use --period EVENT",
+                )
+            if filing_type and not event_form:
+                raise SecError(
+                    P11Reason.P11_EVENT_FORM_INVALID,
+                    "EVENT requests support only --filing-type 6-K or 6-K/A",
+                )
+            if not accession:
+                raise SecError(
+                    P11Reason.P11_EVENT_ACCESSION_REQUIRED,
+                    "EVENT requests require --accession",
+                )
+            normalize_accession(accession)
+            return
+        allowed = {"Q1", "Q2", "Q3", "FY"}
+    else:
+        allowed = {"Q1", "H1", "Q3", "FY"}
     if period not in allowed:
         raise ValueError(f"period {period} is not supported for market {market}")
+    if accession:
+        raise SecError(
+            P11Reason.P11_EVENT_ACCESSION_FORBIDDEN,
+            "--accession is only valid for US --period EVENT requests",
+        )
+    if event_form:
+        raise SecError(
+            P11Reason.P11_EVENT_PERIOD_REQUIRED,
+            "SEC 6-K and 6-K/A requests must use --period EVENT",
+        )
 
 
 def _default_window(year: int, period: str) -> tuple[str, str]:
@@ -738,7 +776,15 @@ def _us_acquire_result(args: argparse.Namespace) -> tuple[Any, Any, RuntimePaths
         registry=registry,
         discovery_root=paths.ingest_root / "us" / "discovery",
     )
-    observation = acquirer.discover(company, fiscal_year=args.year, period=args.period)
+    event_accession = args.accession if args.period == "EVENT" else None
+    event_form = args.filing_type if args.period == "EVENT" and args.filing_type else None
+    observation = acquirer.discover(
+        company,
+        fiscal_year=args.year,
+        period=args.period,
+        accession=event_accession,
+        filing_type=event_form,
+    )
     if observation.state != "UNAMBIGUOUS":
         reason = {
             "NOT_FOUND": "P11_FILING_NOT_FOUND",
@@ -790,6 +836,8 @@ def _us_acquire_result(args: argparse.Namespace) -> tuple[Any, Any, RuntimePaths
         fiscal_year=args.year,
         period=args.period,
         observation=observation,
+        accession=event_accession,
+        filing_type=event_form,
     )
     result = replace(result, plan_action=plan.action.value)
     register_sec_package(registry, result.package)
@@ -826,6 +874,7 @@ def _us_acquire(args: argparse.Namespace, *, quiet: bool = False) -> tuple[int, 
         "discovery_observation_sha256": getattr(result.observation, "observation_sha256", None),
         "discovery_checked_at": getattr(result.observation, "retrieved_at", None),
         "selected_accession": getattr(result.observation, "selected_accession", None),
+        "requested_accession": args.accession,
         "discovery_state": getattr(result.observation, "state", None),
     }
     if not quiet:
@@ -948,6 +997,11 @@ def _us_status(args: argparse.Namespace) -> int:
         fiscal_year=args.year,
         period=args.period,
     )
+    requested_accession = normalize_accession(args.accession) if args.accession else None
+    if requested_accession:
+        bindings = tuple(
+            row for row in bindings if str(row["accession"]) == requested_accession
+        )
     catalog_document: dict[str, Any] | None = None
     if paths.catalog.exists():
         payload = json.loads(paths.catalog.read_text(encoding="utf-8"))
@@ -957,9 +1011,20 @@ def _us_status(args: argparse.Namespace) -> int:
                 and str(row.get("company_id") or f"US:CIK{str(row.get('cik') or '').zfill(10)}").upper() == company.company_id.upper()
                 and int(row.get("fiscal_year", 0)) == args.year
                 and str(row.get("raw_fiscal_period", "")).upper() == args.period
+                and (
+                    requested_accession is None
+                    or str(row.get("selected_accession", "")) == requested_accession
+                )
             ):
                 catalog_document = row
                 break
+    observation = registry.latest_sec_discovery_observation(
+        company_id=company.company_id,
+        fiscal_year=args.year,
+        period=args.period,
+    )
+    if requested_accession and observation is not None and str(observation["selected_accession"] or "") != requested_accession:
+        observation = None
     _print(
         {
             "command": "status",
@@ -968,12 +1033,13 @@ def _us_status(args: argparse.Namespace) -> int:
             "cik": company.cik,
             "fiscal_year": args.year,
             "period": args.period,
+            "requested_accession": requested_accession,
             "bindings": [dict(row) for row in bindings],
             "p8_catalog_registered": catalog_document is not None,
             "p8_catalog_document": catalog_document,
             "discovery_as_of": (
                 None
-                if (observation := registry.latest_sec_discovery_observation(company_id=company.company_id, fiscal_year=args.year, period=args.period)) is None
+                if observation is None
                 else {
                     "observation_sha256": observation["observation_sha256"],
                     "discovery_checked_at": observation["retrieved_at"],
@@ -1215,10 +1281,14 @@ def _add_filing_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--window-end")
     parser.add_argument("--company-id")
     parser.add_argument(
+        "--accession",
+        help="US SEC accession for an explicit 6-K/6-K/A EVENT request.",
+    )
+    parser.add_argument(
         "--filing-type",
         help=(
             "Advanced override. Defaults: Q1/Q3=QUARTERLY_REPORT, "
-            "H1=INTERIM_REPORT, FY=ANNUAL_REPORT."
+            "H1=INTERIM_REPORT, FY=ANNUAL_REPORT; US EVENT accepts 6-K or 6-K/A."
         ),
     )
 

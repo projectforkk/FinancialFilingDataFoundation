@@ -10,6 +10,7 @@ CATALOG_SCHEMA_VERSION = "p8-mcp-catalog-v1"
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SEC_CIK_RE = re.compile(r"^\d{10}$")
 _SEC_COMPANY_ID_RE = re.compile(r"^US:CIK\d{10}$")
+_SEC_ACCESSION_RE = re.compile(r"^\d{10}-\d{2}-\d{6}$")
 
 
 class CatalogError(RuntimeError):
@@ -49,6 +50,14 @@ class CatalogDocument:
     def filing_identity(self) -> tuple[str, str, int, str]:
         stable_company = self.company_id if self.source_kind.upper() == "SEC" and self.company_id else self.ticker
         stable_period = self.raw_fiscal_period or self.filing_type
+        if (
+            self.source_kind.upper() == "SEC"
+            and stable_period.upper() == "EVENT"
+            and self.selected_accession
+        ):
+            # EVENT is deliberately not a single annual slot: an FPI can file
+            # multiple 6-K/6-K/A documents in one fiscal year.
+            stable_period = f"EVENT:{self.selected_accession}"
         return (
             self.market.upper(),
             stable_company.upper(),
@@ -296,7 +305,7 @@ def _parse_document(
                 f"documents[{index}] document_sha256 must equal package_sha256 for SEC",
             )
         raw_period = _required_text(raw, "raw_fiscal_period", index).upper()
-        if raw_period not in {"Q1", "Q2", "Q3", "FY"}:
+        if raw_period not in {"Q1", "Q2", "Q3", "FY", "EVENT"}:
             raise CatalogError(
                 "P8_CATALOG_INVALID",
                 f"documents[{index}].raw_fiscal_period is invalid",
@@ -324,6 +333,11 @@ def _parse_document(
         )
         discovery_checked_at = _required_text(raw, "discovery_checked_at", index)
         selected_accession = _required_text(raw, "selected_accession", index)
+        if raw_period == "EVENT" and not _SEC_ACCESSION_RE.fullmatch(selected_accession):
+            raise CatalogError(
+                "P8_CATALOG_INVALID",
+                f"documents[{index}].selected_accession is invalid for EVENT",
+            )
         discovery_state = _required_text(raw, "discovery_state", index).upper()
         if discovery_state != "UNAMBIGUOUS":
             raise CatalogError(

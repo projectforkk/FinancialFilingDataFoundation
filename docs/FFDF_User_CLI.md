@@ -1,6 +1,6 @@
 # FFDF 用户命令行：下载、解析与入库
 
-适用范围：CN / HK
+适用范围：CN / HK / US
 项目根目录：D:\Codex\FinancialFilingDataFoundation
 
 ## 1. 一次性启用 ffdf 命令
@@ -62,6 +62,38 @@ ffdf acquire --market CN --ticker 600519 --year 2026 --period Q3
 ffdf acquire --market HK --ticker 00700 --year 2024 --period FY
 ~~~
 
+### 美国证券交易委员会年度文件
+
+美国证券交易委员会访问必须使用受监控的联系邮箱。项目当前用户环境已经配置
+`FFDF_SEC_CONTACT_EMAIL`；新机器请先配置，不要把邮箱写入代码或提交到仓库：
+
+~~~powershell
+$env:FFDF_SEC_CONTACT_EMAIL = 'your-monitored-email@example.com'
+~~~
+
+外国私人发行人的年度文件使用 `20-F` 或 `40-F`，美国本土发行人使用 `10-K`；季度文件使用 `10-Q`：
+
+~~~powershell
+.\ffdf.cmd acquire --market US --ticker HTHT --year 2025 --period FY
+.\ffdf.cmd acquire --market US --ticker AAPL --year 2025 --period Q3
+~~~
+
+### 美国证券交易委员会 6-K/6-K/A 事件文件
+
+`6-K` 不是标准化季度槽位。季度业绩、中期业绩和其他公告都可能使用 `6-K`，因此必须提供 SEC accession，并使用 `EVENT`；不会自动把它标成 Q1、H1 或 Q3：
+
+~~~powershell
+.\ffdf.cmd acquire --market US --ticker HTHT --year 2026 --period EVENT --filing-type 6-K --accession 0001104659-26-109789
+~~~
+
+如需解析并尝试进入 Registry/P8，使用同一 accession：
+
+~~~powershell
+.\ffdf.cmd ingest --market US --ticker HTHT --year 2026 --period EVENT --filing-type 6-K --accession 0001104659-26-109789
+~~~
+
+`EVENT` 表示 SEC 事件文件，不等于财务期间。若解析结果缺少结构化事实或存在质量问题，FFDF 会保留原始包和验证结果，但不会发布为 research-ready。
+
 ## 3. 下载并完整解析入库
 
 标准命令：
@@ -117,8 +149,9 @@ ffdf status --market CN --ticker 600519 --year 2026 --period Q3
 | H1 | 半年度 |
 | Q3 | 三季度 |
 | FY | 年度 |
+| EVENT | 按 accession 指定的美国证券交易委员会 6-K/6-K/A 事件文件 |
 
-当前没有 Q2 参数。
+CN/HK 当前没有 Q2 参数；US 周期路径支持 Q1/Q2/Q3/FY。US 的 `EVENT` 只用于显式 6-K/6-K/A 下载。
 
 ## 6. 公告搜索窗口
 
@@ -174,6 +207,10 @@ workspace/ingest/
     p5/
     p6/
     p7/
+  us/
+    discovery/
+    p7/
+    p11/
 ~~~
 
 研究入口仍然是：
@@ -223,4 +260,10 @@ ffdf ingest --market CN --ticker 600519 --year 2026 --period Q3
 
 ~~~powershell
 ffdf status --market CN --ticker 600519 --year 2026 --period Q3
+~~~
+
+美国事件文件状态：
+
+~~~powershell
+.\ffdf.cmd status --market US --ticker HTHT --year 2026 --period EVENT --accession 0001104659-26-109789
 ~~~
