@@ -19,6 +19,7 @@ from .discovery import (
     parse_submissions,
     select_history_chunks,
     select_filing,
+    verify_sec_discovery_observation,
 )
 from .errors import P11Reason, SecError
 from .http import SecHttpClient
@@ -364,6 +365,13 @@ class SecAcquirer:
         accession: str | None = None,
         filing_type: str | None = None,
     ) -> tuple[SecDiscoveryObservation, tuple[SecFilingCandidate, ...]]:
+        aggregate, source_documents = self.submissions_snapshot(company, fiscal_year=fiscal_year, period=period)
+        return self._select_snapshot(company, aggregate, source_documents, fiscal_year=fiscal_year,
+                                     period=period, accession=accession, filing_type=filing_type)
+
+    def submissions_snapshot(
+        self, company: SecCompanyRef, *, fiscal_year: int, period: str,
+    ) -> tuple[SecSubmissions, list[dict[str, Any]]]:
         if not callable(getattr(self.client, "fetch", None)):
             raise SecError(P11Reason.P11_DISCOVERY_FRESHNESS_UNKNOWN, "SEC discovery client is unavailable")
         source_documents: list[dict[str, Any]] = []
@@ -422,6 +430,12 @@ class SecAcquirer:
             history_ranges=submissions.history_ranges,
             incomplete_periodic_rows=tuple(incomplete_periodic_rows),
         )
+        return aggregate, source_documents
+
+    def _select_snapshot(
+        self, company: SecCompanyRef, aggregate: SecSubmissions, source_documents: list[dict[str, Any]],
+        *, fiscal_year: int, period: str, accession: str | None, filing_type: str | None,
+    ) -> tuple[SecDiscoveryObservation, tuple[SecFilingCandidate, ...]]:
         _reject_incomplete_rows_near_slot(aggregate, fiscal_year)
         candidates = discover_filings(
             aggregate,
@@ -454,7 +468,13 @@ class SecAcquirer:
         period: str,
         accession: str | None = None,
         filing_type: str | None = None,
+        snapshot: tuple[SecSubmissions, list[dict[str, Any]]] | None = None,
     ) -> SecDiscoveryObservation:
+        if snapshot is not None:
+            if snapshot[0].company.cik != company.cik or period != "EVENT":
+                raise SecError(P11Reason.P11_INVALID_US_IDENTITY, "invalid event snapshot")
+            return self._select_snapshot(company, *snapshot, fiscal_year=fiscal_year, period=period,
+                                         accession=accession, filing_type=filing_type)[0]
         observation, _ = self._discover_with_candidates(
             company,
             fiscal_year=fiscal_year,
@@ -491,6 +511,12 @@ class SecAcquirer:
                 "SLOT_CANDIDATE_CONFLICT": P11Reason.P11_SLOT_CANDIDATE_CONFLICT,
             }.get(observation.state, P11Reason.P11_DISCOVERY_FRESHNESS_UNKNOWN)
             raise SecError(reason, f"SEC discovery state is {observation.state}")
+        if period.upper() == "EVENT" or any(c.form in {"6-K", "6-K/A"} for c in candidates):
+            if (not accession or period.upper() != "EVENT" or len(candidates) != 1
+                    or candidates[0].form != (filing_type or "6-K").strip().upper()):
+                raise SecError(P11Reason.P11_FORM_POLICY_MISMATCH, "event request differs from discovery")
+            verify_sec_discovery_observation(observation, expected_cik=company.cik, expected_period="EVENT",
+                                             expected_fiscal_year=fiscal_year, expected_accession=accession)
         candidate = select_filing(candidates)
         source_url = complete_submission_url(company.cik, candidate.accession)
         package_max_bytes = getattr(self.client.config, "package_max_bytes", 512 * 1024 * 1024)
@@ -536,6 +562,8 @@ class SecAcquirer:
         }
         primary_name = normalize_archive_relative_name(candidate.primary_document)
         primary_document = inventory.by_filename(primary_name)
+        if period.upper() == "EVENT" and primary_document.document_type.upper() != candidate.form:
+            raise SecError(P11Reason.P11_PROVENANCE_MISMATCH, "event primary form differs from discovery")
         primary_body = primary_document.payload(source_container.body)
         primary_document.validate_payload(source_container.body, primary=True)
         primary_url = archive_member_url(company.cik, candidate.accession, primary_name)

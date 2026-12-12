@@ -1099,13 +1099,18 @@ class SQLiteRegistry:
         company_id: str,
         fiscal_year: int,
         period: str,
+        accession: str | None = None,
     ) -> sqlite3.Row | None:
-        rows = self.list_sec_discovery_observations(
-            company_id=company_id,
-            fiscal_year=fiscal_year,
-            period=period,
-        )
-        return rows[0] if rows else None
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                SELECT * FROM sec_discovery_observations
+                WHERE company_id = ? AND fiscal_year = ? AND raw_fiscal_period = ?
+                  AND (? IS NULL OR selected_accession = ?)
+                ORDER BY retrieved_at DESC, observation_sha256 DESC LIMIT 1
+                """,
+                (company_id, int(fiscal_year), period.upper(), accession, accession),
+            ).fetchone()
 
     def register_sec_source_container(self, container: object) -> None:
         metadata = container.metadata()

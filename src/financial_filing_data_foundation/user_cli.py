@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 from dataclasses import dataclass, replace
@@ -35,6 +36,8 @@ from financial_filing_data_foundation.validation import (
     validate_document_artifacts,
 )
 from financial_filing_data_foundation.us_sec.acquisition import SecAcquirer, candidate_from_package
+from financial_filing_data_foundation.us_sec.discovery import verify_sec_discovery_observation
+from financial_filing_data_foundation.us_sec.results import index_results, save_members, summarize_results
 from financial_filing_data_foundation.us_sec.errors import P11Reason, SecError
 from financial_filing_data_foundation.us_sec.http import SecHttpClient, SecHttpConfig
 from financial_filing_data_foundation.us_sec.identity import normalize_accession, normalize_cik, sec_company
@@ -168,7 +171,7 @@ def _validate_market_period(args: argparse.Namespace) -> None:
                     P11Reason.P11_EVENT_ACCESSION_REQUIRED,
                     "EVENT requests require --accession",
                 )
-            normalize_accession(accession)
+            args.accession = normalize_accession(accession)
             return
         allowed = {"Q1", "Q2", "Q3", "FY"}
     else:
@@ -761,7 +764,7 @@ def _current_reusable_sec_artifacts(
     return None
 
 
-def _us_acquire_result(args: argparse.Namespace) -> tuple[Any, Any, RuntimePaths]:
+def _us_context(args: argparse.Namespace):
     root = _project_root()
     paths = _runtime_paths(root)
     company, client = _us_company_and_client(args)
@@ -776,6 +779,11 @@ def _us_acquire_result(args: argparse.Namespace) -> tuple[Any, Any, RuntimePaths
         registry=registry,
         discovery_root=paths.ingest_root / "us" / "discovery",
     )
+    return company, acquirer, registry, paths
+
+
+def _us_acquire_result(args: argparse.Namespace, *, context=None, snapshot=None) -> tuple[Any, Any, RuntimePaths]:
+    company, acquirer, registry, paths = context or _us_context(args)
     event_accession = args.accession if args.period == "EVENT" else None
     event_form = args.filing_type if args.period == "EVENT" and args.filing_type else None
     observation = acquirer.discover(
@@ -784,6 +792,7 @@ def _us_acquire_result(args: argparse.Namespace) -> tuple[Any, Any, RuntimePaths
         period=args.period,
         accession=event_accession,
         filing_type=event_form,
+        **({"snapshot": snapshot} if snapshot is not None else {}),
     )
     if observation.state != "UNAMBIGUOUS":
         reason = {
@@ -812,6 +821,9 @@ def _us_acquire_result(args: argparse.Namespace) -> tuple[Any, Any, RuntimePaths
         current_source = _current_sec_provenance(package=local_package, paths=paths, registry=registry)
         if current_source is None:
             raise SecError(P11Reason.P11_PROVENANCE_MISMATCH, "SEC local package is not currently source-attested")
+        if args.period == "EVENT":
+            verify_sec_discovery_observation(observation, package=local_package, expected_cik=company.cik,
+                                             expected_fiscal_year=args.year, expected_accession=event_accession)
         result = SecAcquisitionResult(
             package=local_package,
             candidate=candidate_from_package(local_package, company),
@@ -880,6 +892,82 @@ def _us_acquire(args: argparse.Namespace, *, quiet: bool = False) -> tuple[int, 
     if not quiet:
         _print(payload)
     return 0, payload, result, paths, registry
+
+
+def _us_results(args: argparse.Namespace) -> int:
+    if not 1900 <= args.from_year <= args.to_year <= 2200:
+        raise ValueError("expected 1900 <= from-year <= to-year <= 2200")
+    context = _us_context(args)
+    company, acquirer, registry, paths = context
+    snapshot = acquirer.submissions_snapshot(company, fiscal_year=args.from_year, period="EVENT")
+    submissions = snapshot[0]
+    if submissions.incomplete_periodic_rows:
+        raise SecError(P11Reason.P11_SEC_DISCOVERY_FAILED, "incomplete SEC history prevents full results scan")
+    today = date.today()
+    years = range(args.from_year, args.to_year + 1)
+    events, annuals, errors = [], [], []
+    folder = paths.ingest_root / "us" / "results" / company.cik
+    requests = []
+    for candidate in sorted(submissions.candidates, key=lambda c: (c.filing_date, c.accession)):
+        filed = date.fromisoformat(candidate.filing_date)
+        if candidate.base_form == "6-K" and args.from_year <= filed.year and filed <= today:
+            requests.append((filed.year, "EVENT", candidate.accession, candidate.form))
+    for year in years:
+        if any(c.base_form in {"20-F", "40-F"} and (c.report_period or "")[:4] == str(year)
+               for c in submissions.candidates):
+            requests.append((year, "FY", None, None))
+
+    for year, period, accession, form in requests:
+        request = argparse.Namespace(year=year, period=period, accession=accession, filing_type=form)
+        try:
+            _, result, _ = _us_acquire_result(
+                request, context=context, snapshot=snapshot if period == "EVENT" else None,
+            )
+            pkg, source = result.package, result.source_container
+            if period == "FY" and pkg.form not in {"20-F", "40-F"}:
+                raise SecError(P11Reason.P11_FORM_POLICY_MISMATCH, "expected a foreign issuer annual filing")
+            registry.verify_sec_package_provenance(pkg)
+            verify_sec_discovery_observation(result.observation, package=pkg, expected_cik=company.cik,
+                                             expected_fiscal_year=year, expected_period=period)
+            matches = index_results(source, pkg.primary_document) if accession else []
+            matches = [m for m in matches if m["year"] in years]
+            save_members(source, matches, folder)
+            row = {
+                "status": "REUSED_LOCAL" if result.reused else "DOWNLOADED",
+                "accession": pkg.accession, "form": pkg.form, "filing_date": pkg.filing_date,
+                "year": year, "report_date": pkg.report_period,
+                "package_sha256": pkg.package_sha256, "source_sha256": source.source_container_sha256,
+                "source_url": source.source_url, "bytes": source.byte_length,
+                "source_path": str(SecSourceContainerStore(paths.raw_store).container_dir(
+                    source.source_container_sha256) / "source.txt"),
+                "provenance_sha256": result.provenance.provenance_sha256,
+                "observation_sha256": result.observation.observation_sha256,
+                "primary_path": str(acquirer.package_store.package_dir(pkg.package_sha256)
+                                    / "members" / pkg.primary_document),
+                "matches": matches,
+            }
+            (events if accession else annuals).append(row)
+        except (SecError, ValueError, OSError, sqlite3.Error) as exc:
+            errors.append({"accession": accession, "year": year, "period": period,
+                           "reason": getattr(exc, "reason_code", type(exc).__name__), "message": str(exc)})
+            if getattr(exc, "reason_code", None) in {"P11_SEC_RATE_LIMITED", "P11_SEC_ACCESS_DENIED"}:
+                break
+    summary = summarize_results(years, events, annuals, today, submissions.fiscal_year_end)
+    complete = not errors and not summary["missing"] and not summary["review"] and bool(annuals or summary["coverage"])
+    payload = {
+        "command": "acquire-results", "market": "US", "ticker": company.ticker, "cik": company.cik,
+        "from_year": args.from_year, "to_year": args.to_year, "as_of": today.isoformat(),
+        "status": "COMPLETE" if complete else "REVIEW_REQUIRED", "candidate_count": len(requests),
+        "events": events, "annuals": annuals, "errors": errors, **summary,
+    }
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder,
+                                     suffix=".json", prefix=f"{args.from_year}-{args.to_year}-",
+                                     delete=False) as out:
+        payload["manifest"] = out.name
+        json.dump(payload, out, ensure_ascii=False, indent=2)
+    _print(payload)
+    return 0 if complete else 6
 
 
 def _us_ingest(args: argparse.Namespace) -> int:
@@ -1022,9 +1110,8 @@ def _us_status(args: argparse.Namespace) -> int:
         company_id=company.company_id,
         fiscal_year=args.year,
         period=args.period,
+        accession=requested_accession,
     )
-    if requested_accession and observation is not None and str(observation["selected_accession"] or "") != requested_accession:
-        observation = None
     _print(
         {
             "command": "status",
@@ -1301,6 +1388,15 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    results = sub.add_parser("acquire-results", help="Download SEC FPI annuals and scan 6-K exhibits for results.")
+    results.add_argument("--market", required=True, choices=("US",))
+    identity = results.add_mutually_exclusive_group(required=True)
+    identity.add_argument("--ticker")
+    identity.add_argument("--cik")
+    results.add_argument("--from-year", type=int, required=True)
+    results.add_argument("--to-year", type=int, required=True)
+    results.set_defaults(func=_us_results)
 
     acquire = sub.add_parser(
         "acquire",

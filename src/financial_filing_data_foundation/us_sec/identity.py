@@ -7,7 +7,7 @@ from .errors import P11Reason, SecError
 from .models import SecCompanyRef
 
 
-_ACCESSION_RE = re.compile(r"^\d{10}-\d{2}-\d{6}$")
+_ACCESSION_RE = re.compile(r"^[0-9]{10}-[0-9]{2}-[0-9]{6}$")
 
 
 def normalize_cik(value: str) -> str:

@@ -358,3 +358,130 @@ def test_p8_event_identity_is_unique_per_accession(tmp_path: Path) -> None:
         f"EVENT:{ACCESSION}",
         "EVENT:0001104659-26-127472",
     }
+
+
+def test_amendment_is_individually_replayable(tmp_path):
+    current = _event_submissions()
+    current["filings"]["recent"]["form"][0] = "6-K/A"
+    acq, company, _ = _event_acquirer(tmp_path, current=current, accession=ACCESSION,
+                                      filename="htht-20260923x6k.htm", form="6-K/A")
+    result = acq.acquire(company, fiscal_year=2026, period="EVENT",
+                         accession=ACCESSION, filing_type="6-K/A")
+    assert result.package.form == "6-K/A" and result.candidate.amended
+    verify_sec_discovery_observation(result.observation, package=result.package)
+
+
+def test_event_wrong_year_or_form_has_no_match():
+    rows = parse_submissions(_event_submissions(), company=sec_company(cik=CIK, ticker="HTHT"),
+                             include_event_forms=True)
+    assert not discover_filings(rows, fiscal_year=2021, period="EVENT", accession=ACCESSION)
+    assert not discover_filings(rows, fiscal_year=2026, period="EVENT", accession=ACCESSION,
+                                filing_type="6-K/A")
+
+
+def test_status_returns_older_accession_observation(tmp_path, monkeypatch, capsys):
+    from financial_filing_data_foundation.registry import SQLiteRegistry
+    from financial_filing_data_foundation.user_cli import main
+
+    monkeypatch.setenv("FFDF_ROOT", str(tmp_path))
+    acq, company, _ = _event_acquirer(tmp_path, current=_event_submissions(),
+                                      accession=ACCESSION, filename="htht-20260923x6k.htm")
+    acq.registry = SQLiteRegistry(tmp_path / "workspace/ingest/registry.sqlite")
+    for accession in (ACCESSION, "0001104659-26-127472"):
+        acq.discover(company, fiscal_year=2026, period="EVENT", accession=accession)
+    assert main(["status", "--market", "US", "--cik", CIK, "--year", "2026",
+                 "--period", "EVENT", "--accession", ACCESSION]) == 0
+    assert json.loads(capsys.readouterr().out)["discovery_as_of"]["selected_accession"] == ACCESSION
+
+
+def test_results_command_reads_exhibit_and_reuses_source(tmp_path, monkeypatch, capsys):
+    from financial_filing_data_foundation import user_cli
+
+    monkeypatch.setenv("FFDF_ROOT", str(tmp_path))
+    current = _event_submissions()
+    for values in current["filings"]["recent"].values():
+        values.pop()
+    current["filings"]["recent"]["filingDate"][0] = "2026-03-20"
+    current["filings"]["recent"]["reportDate"][0] = "2026-03-20"
+    primary = "htht-20260923x6k.htm"
+    exhibit = (b"<DOCUMENT>\r\n<TYPE>EX-99.1\r\n<SEQUENCE>2\r\n<FILENAME>results.htm\r\n<TEXT>\r\n"
+               b"<html><body>Example Ltd Reports Fourth Quarter and Full Year 2025 "
+               b"Unaudited Financial Results. Net revenues increased.</body></html>\r\n"
+               b"</TEXT>\r\n</DOCUMENT>\r\n")
+    calls = []
+
+    def transport(url, headers, timeout):
+        if url.endswith(f"CIK{CIK}.json"):
+            return SecResponse(200, {"Content-Type": "application/json"}, json.dumps(current).encode(), url)
+        if url.endswith(ACCESSION + ".txt"):
+            calls.append(url)
+            body = _complete_submission(ACCESSION, primary).replace(b"</SEC-DOCUMENT>", exhibit + b"</SEC-DOCUMENT>")
+            return SecResponse(200, {"Content-Type": "text/plain"}, body, url)
+        raise AssertionError(url)
+
+    client = SecHttpClient(SecHttpConfig(contact_email="ops@example.org"), transport=transport, sleep=lambda _: None)
+    monkeypatch.setattr(user_cli, "SecHttpClient", lambda *a, **k: client)
+    monkeypatch.setenv("FFDF_SEC_CONTACT_EMAIL", "ops@example.org")
+    cmd = ["acquire-results", "--market", "US", "--cik", CIK, "--from-year", "2025", "--to-year", "2025"]
+    for status in ("DOWNLOADED", "REUSED_LOCAL"):
+        assert user_cli.main(cmd) == 6  # incomplete coverage
+        result = json.loads(capsys.readouterr().out)
+        row, = result["events"]
+        assert row["status"] == status and row["accession"] == ACCESSION
+        assert row["matches"][0]["period"] == "Q4"
+        assert row["matches"][0]["year"] == 2025
+        assert row["matches"][0]["filename"] == "results.htm"
+        assert Path(row["matches"][0]["member_path"]).read_bytes().startswith(b"<html><body>Example")
+        assert json.loads(Path(result["manifest"]).read_text(encoding="utf-8")) == result
+    assert len(calls) == 1
+
+
+def test_period_labels_require_actual_results_and_explicit_year():
+    from financial_filing_data_foundation.us_sec import results
+    for text in (
+        "Reports preliminary results for hotel operations in the third quarter of 2026",
+        "To Report Third Quarter 2026 Financial Results on November 16",
+        "Announces Date to Release First Quarter 2025 Unaudited Financial Results",
+        "Reports Third Quarter 2025 Operating Results",
+        "Third Quarter 2025 Financial Results Conference Call Notice",
+        "Issuer Announces Third Quarter 2025 Financial Results Release Date",
+        "Issuer Announces Third Quarter 2025 Financial Results Conference Call",
+        "First Quarter 2024 net revenues compared to First Quarter 2023",
+        "Reports First Quarter Unaudited Financial Results",
+    ):
+        assert results.labels(text) == []
+    assert [(y, p) for y, p, _ in results.labels(
+        "Company Reports Second Quarter and Interim of 2021 Unaudited Financial Results"
+    )] == [(2021, "Q2"), (2021, "H1")]
+    assert [(y, p) for y, p, _ in results.labels(
+        "Company Announces Third Quarter 2026 Unaudited Financial Results"
+    )] == [(2026, "Q3")]
+    assert [(y, p) for y, p, _ in results.labels(
+        "Condensed Consolidated Financial Statements for the Nine Months Ended September 30, 2021 and 2022"
+    )] == [(2022, "9M")]
+    assert [(y, p) for y, p, _ in results.labels(
+        "Unaudited Consolidated Financial Statements for the Six Months Ended June 30, 2025 and 2026"
+    )] == [(2026, "H1")]
+
+
+def test_alternate_release_headings_and_mixed_periods():
+    from financial_filing_data_foundation.us_sec.results import labels
+    for text in ("Issuer Announces Unaudited Financial Results for the First Quarter of 2024",
+                 "Issuer Reports Q1 2024 Financial Results",
+                 "Issuer Reports 2024 First Quarter Unaudited Financial Results",
+                 "Issuer Reports First Quarter 2024 Financial Results"):
+        assert [(y, p) for y, p, _ in labels(text)] == [(2024, "Q1")]
+    assert not labels("Issuer Reports Third Quarter and Full Year 2025 Financial Results")
+
+
+def test_conflicting_h1_releases_require_review():
+    from datetime import date
+    from financial_filing_data_foundation.us_sec.results import summarize_results
+    events = [{"accession": acc, "form": "6-K", "matches": [
+        {"year": 2025, "period": "H1", "kind": "RELEASE"}]} for acc in ("a", "b")]
+    summary = summarize_results([2025], events, [], date(2025, 8, 10), "1231")
+    assert summary["review"] == ["2025-H1"]
+    assert summary["future"] == ["2025-Q3", "2025-Q4", "2025-FY"]
+    assert summary["missing"] == ["2025-Q1", "2025-Q2"]
+    events[1]["matches"][0]["kind"] = "STATEMENT"
+    assert not summarize_results([2025], events, [], date(2025, 8, 10), "1231")["review"]

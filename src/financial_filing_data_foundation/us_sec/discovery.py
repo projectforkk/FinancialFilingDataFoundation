@@ -86,6 +86,10 @@ def derive_discovery_decision(
     candidates: Iterable[SecFilingCandidate],
 ) -> SecDiscoveryDecision:
     rows = merge_filing_candidates(candidates)
+    # A single, explicitly selected 6-K/A is its own event. Periodic
+    # amendments still require the original/variant conflict checks.
+    if len(rows) == 1 and rows[0].form == "6-K/A":
+        return SecDiscoveryDecision("UNAMBIGUOUS", rows[0].accession)
     originals = tuple(row for row in rows if not row.amended)
     amendments = tuple(row for row in rows if row.amended)
     if not rows:
@@ -1134,6 +1138,7 @@ def discover_filings(
             candidate
             for candidate in submissions.candidates
             if candidate.accession == str(accession)
+            and date.fromisoformat(candidate.filing_date).year == fiscal_year
             and candidate.form == requested_form
             and candidate.base_form == "6-K"
             and candidate.issuer_kind is SecIssuerKind.FPI
@@ -1229,6 +1234,8 @@ def discover_filings(
 
 def select_filing(candidates: Iterable[SecFilingCandidate]) -> SecFilingCandidate:
     rows = tuple(candidates)
+    if len(rows) == 1 and rows[0].form == "6-K/A":
+        return rows[0]
     originals = tuple(row for row in rows if not row.amended)
     amendments = tuple(row for row in rows if row.amended)
     if not rows:
